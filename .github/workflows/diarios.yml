@@ -1,0 +1,39 @@
+name: diarios
+on:
+  schedule:
+    - cron: '5,35 * * * *'
+  workflow_dispatch:
+    inputs:
+      ping:
+        description: 'si = pruebas de envio'
+        default: 'no'
+permissions:
+  contents: read
+concurrency:
+  group: diarios
+  cancel-in-progress: true
+jobs:
+  diarios:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Agenda / Opinion / Informe (hora Madrid)
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_AGENDA_TOPIC: ${{ secrets.NTFY_AGENDA_TOPIC }}
+          ICS_URLS: ${{ secrets.ICS_URLS }}
+          GOOGLE_KEY_JSON: ${{ secrets.GOOGLE_KEY_JSON }}
+          CLOUD_SKIP_DB: '1'
+          PING: ${{ github.event.inputs.ping }}
+        run: |
+          H=$(TZ=Europe/Madrid date +%H); M=$(TZ=Europe/Madrid date +%M)
+          echo "Madrid: $H:$M"
+          if [ "${PING}" = "si" ]; then
+            node scripts/opinion-diaria.js --enviar
+            exit 0
+          fi
+          if [ "$H" = "7" ] && [ "$M" = "35" ]; then node scripts/agenda-diaria.js; fi
+          if [ "$H" = "20" ] && [ "$M" = "35" ]; then node scripts/agenda-diaria.js --manana; fi
+          if [ "$H" = "20" ] && [ "$M" = "5" ]; then node scripts/opinion-diaria.js; fi
+          if [ "$H" = "21" ] && [ "$M" = "5" ]; then node scripts/informe-diario.js --enviar; fi

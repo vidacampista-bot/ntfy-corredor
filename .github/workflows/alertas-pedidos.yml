@@ -1,0 +1,645 @@
+name: alertas-pedidos
+on:
+  schedule:
+    - cron: '*/6 * * * *'
+  workflow_dispatch:
+    inputs:
+      ping:
+        description: 'si = enviar mensaje de prueba'
+        default: 'no'
+permissions:
+  contents: write
+concurrency:
+  group: alerta-pedidos
+  cancel-in-progress: true
+jobs:
+  alerta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Corredor de alertas
+        env:
+          WS_KEY: ${{ secrets.WS_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          PING: ${{ github.event.inputs.ping }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          cat > /tmp/oc.js <<'EOFX'
+          const https = require('https');
+
+          const EXCLUDED = '6,7,8,10,12,19,20,22,26,33,34,36,38,42,43,45,54,55,56,57,58,61,62,66,73,74,80'.split(',').map(s => parseInt(s, 10));
+          // Criterio de VENTA (espejo EXACTO del PC ntfy-pedidos.js, Vida 7 col J "paid"=1, 18/11):
+          // reembolsados (7), fantasmas (0) y estados sin cobrar NO suman ni cuentan. UNA sola regla PC+nube.
+          const PAID_STATES = [3, 4, 5, 9, 17, 21, 55, 67, 78, 79, 81];
+          const effDe = r => (PAID_STATES.includes(parseInt(r.current_state, 10)) ? 1 : 0);
+          const TOPIC = process.env.NTFY_TOPIC;
+            if (!TOPIC) { console.error('FALLO: falta NTFY_TOPIC (Secret).'); process.exit(1); }
+          const WS = process.env.WS_KEY;
+          const PING = process.env.PING;
+          const TOPIC_HB = TOPIC + '-hbn';
+          // Escalonado entre pushes: ntfy sella por segundo, rafagas sin pausa = misma marca
+          // de tiempo = orden aleatorio aparente en la app (queja 02/12). ~1.15s por mensaje.
+          const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+          const tfNm = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Madrid', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+          function nowMadridStr(offsetMs) {
+            const p = Object.fromEntries(tfNm.formatToParts(new Date(Date.now() + (offsetMs || 0))).map(x => [x.type, x.value]));
+            const h = String(parseInt(p.hour === '24' ? '0' : p.hour, 10) % 24).padStart(2, '0');
+            return p.year + '-' + p.month + '-' + p.day + ' ' + h + ':' + p.minute + ':' + p.second;
+          }
+          // Latido por ciclo a topic propio: matriz-guard detecta si la nube deja de correr
+          async function latidoNube() { try { await postNtfy('hc nube ok', 'hc ' + nowMadridStr(), 1, TOPIC_HB); } catch (_) {} }
+
+          const STATE_NAMES = { 2: 'Pago aceptado', 3: 'Preparacion en curso', 4: 'Enviado', 5: 'Entregado', 10: 'En espera de pago por transferencia bancaria', 17: 'Pagado efectivo tienda', 20: 'Pago Secura pendiente', 21: 'Pagado con tarjeta en tienda', 27: 'Pago pendiente de aceptacion', 52: 'Pago aceptado remoto', 81: 'Preparacion en almacen' };
+
+          // Colores por importe: reglas extraidas del formato condicional de Vida 7 (Pedidos, col E)
+          // 99-299 amarillo, 300-599 verde, 600-999.99 magenta, >1000 rojo. <99 sin color.
+          // PRIORIDAD MAXIMA 4: la 5 (urgente) suena en bucle en Android hasta abrir la app — prohibida.
+          const UMBRALES_COLOR = [
+            { min: 1000, emoji: '🔴', prio: 4 },
+            { min: 600, emoji: '🟣', prio: 4 },
+            { min: 300, emoji: '🟢', prio: 3 },
+            { min: 99, emoji: '🟡', prio: 3 }
+          ];
+          function colorDeImporte(total) {
+            try {
+              const t = Number(total) || 0;
+              for (const u of UMBRALES_COLOR) if (t >= u.min) return u;
+            } catch (_) {}
+            return { emoji: '', prio: 3 };
+          }
+          // Sonido por regla del usuario: >500 € = 4 ka-chings -> canal prioridad alta (prio 4). Colores Vida 7 intactos.
+          function prioDeImporte(total) {
+            const t = Number(total) || 0;
+            return t > 500 ? 4 : colorDeImporte(t).prio;
+          }
+
+          // Horario nocturno (Madrid 23:00-07:00): los pedidos llegan SILENCIOSOS (prioridad 1, sin sonido)
+          function esNocturno() {
+            try {
+              const h = Number(new Intl.DateTimeFormat('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', hour12: false }).format(new Date()));
+              return h >= 23 || h < 7;
+            } catch (_) { const h = new Date().getHours(); return h >= 23 || h < 7; }
+          }
+
+          // Hueco sin pedidos (una vez por hueco, dedupe por caché ya que la nube no tiene estado)
+          const GAP_MS = 4 * 3600 * 1000;
+          function haceH(mins) {
+            if (mins >= 1440) return Math.floor(mins / 1440) + 'd ' + Math.round((mins % 1440) / 60) + 'h';
+            const h = Math.floor(mins / 60), m = Math.round(mins % 60);
+            return h + 'h ' + (m < 10 ? '0' : '') + m + 'm';
+          }
+          // Resumen horario (08-24h Madrid): en punto de hora, hora pasada + acumulado del dia (pedidos + cobrado), silencioso
+          async function yaResumen(hh, fecha) {
+            return new Promise(resolve => {
+              https.get({ hostname: 'ntfy.sh', path: '/' + TOPIC + '/json?poll=1&since=12h' }, res => {
+                let b = '';
+                res.on('data', c => b += c);
+                res.on('end', () => {
+                  const hit = b.split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch (_) { return null; } })
+                    .filter(m => m && m.event === 'message' && (m.title || ''))
+                    .some(m => m.title.includes('Resumen horario ' + hh + ':00') && m.title.includes(fecha));
+                  resolve(hit);
+                });
+              }).on('error', () => resolve(false));
+            });
+          }
+          // Cierre del dia (00:00-00:19 Madrid, silencioso): hora 23-24 del dia anterior + total del dia
+          async function yaCierre(ayer) {
+            return new Promise(resolve => {
+              https.get({ hostname: 'ntfy.sh', path: '/' + TOPIC + '/json?poll=1&since=12h' }, res => {
+                let b = '';
+                res.on('data', c => b += c);
+                res.on('end', () => {
+                  const hit = b.split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch (_) { return null; } })
+                    .filter(m => m && m.event === 'message' && (m.title || ''))
+                    .some(m => m.title.includes('Cierre del dia') && m.title.includes(ayer));
+                  resolve(hit);
+                });
+              }).on('error', () => resolve(false));
+            });
+          }
+          async function cierreDelDia() {
+            try {
+              const opts = { timeZone: 'Europe/Madrid' };
+              const min = Number(new Intl.DateTimeFormat('es-ES', { ...opts, minute: '2-digit', hour12: false }).format(new Date()));
+              if (min > 19) return;
+              const ayer = new Intl.DateTimeFormat('es-ES', { ...opts, day: '2-digit', month: '2-digit', year: 'numeric' }).format(new Date(Date.now() - 24 * 3600 * 1000));
+              // fetch propio: las filas del corredor vienen cortadas a 12h y faltaria la manana de ayer
+              const raw = await apiOrders();
+              const rows = (raw.orders || []).filter(o => !EXCLUDED.includes(parseInt(o.current_state, 10)));
+              if (!rows.length) return;
+              if (await yaCierre(ayer)) return;
+              // fecha en ISO desde el 'dd/mm/yyyy' de Madrid: date_add es hora de la tienda, se compara como cadena
+              const ayerIso = ayer.slice(6, 10) + '-' + ayer.slice(3, 5) + '-' + ayer.slice(0, 2);
+              const delDia = rows.filter(r => String(r.date_add).slice(0, 10) === ayerIso);
+              const ultimaHora = delDia.filter(r => String(r.date_add).slice(11, 16) >= '23:00');
+              const sum = arr => arr.reduce((s, r) => s + effDe(r) * (Number(r.total_paid_tax_incl) || 0), 0);
+              const cnt = arr => arr.reduce((s, r) => s + effDe(r), 0);
+              const eur = n => n.toLocaleString('es-ES', { style: 'currency', currency: 'EUR', maximumFractionDigits: 0 });
+              const linea1 = `Hora pasada (23:00-24:00): ${cnt(ultimaHora)} pedido(s) · ${eur(sum(ultimaHora))}`;
+              const monedas = Math.floor(sum(delDia) / 2000);
+              const linea2 = `Resumen del dia: ${cnt(delDia)} pedido(s) · ${eur(sum(delDia))}` + (monedas >= 1 ? ' ' + '🪙'.repeat(monedas) : '');
+              const code = await postNtfy(`Cierre del dia ${ayer}`, `🌙 Cierre ${ayer} · 00:00\n${linea1}\n${linea2}`, 2);
+              console.log('[nube] cierre dia ' + code + ': ' + linea2);
+              if (code !== 200) process.exit(1);
+            } catch (e) {
+              console.log('WARN cierre: ' + e.message);
+            }
+          }
+          async function enviarResumenHora(rows, hora, fecha, esRetro) {
+            try {
+              if (!rows || !rows.length) return;
+              // ventanas en hora Madrid con CADENAS puras: date_add YA es hora de la tienda (Madrid).
+              // Sin Date(): el parse local heredaba el TZ del corredor (UTC en nube = +2h de desvio de ventana)
+              const filaDe = r => {
+                const s = String(r.date_add);
+                return { when: s.slice(8, 10) + '/' + s.slice(5, 7) + '/' + s.slice(0, 4), minOfDay: (parseInt(s.slice(11, 13), 10) % 24) * 60 + parseInt(s.slice(14, 16), 10) };
+              };
+              const win = rows.filter(r => { const f = filaDe(r); return f.when === fecha && f.minOfDay >= (hora - 1) * 60 && f.minOfDay < hora * 60; });
+              const hoy = rows.filter(r => filaDe(r).when === fecha);
+              const sum = arr => arr.reduce((s, r) => s + effDe(r) * (Number(r.total_paid_tax_incl) || 0), 0);
+              const cnt = arr => arr.reduce((s, r) => s + effDe(r), 0);
+              const eur = n => n.toLocaleString('es-ES', { style: 'currency', currency: 'EUR', maximumFractionDigits: 0 });
+              const linea1 = `Hora pasada (${String(hora - 1).padStart(2, '0')}:00-${String(hora).padStart(2, '0')}:00): ${cnt(win)} pedido(s) · ${eur(sum(win))}` + (esRetro ? ' · recuperada' : '');
+              const monedas = Math.floor(sum(hoy) / 2000);
+              const linea2 = `Acumulado hoy: ${cnt(hoy)} pedido(s) · ${eur(sum(hoy))}` + (monedas >= 1 ? ' ' + '🪙'.repeat(monedas) : '');
+              const code = await postNtfy(`Resumen horario ${String(hora).padStart(2, '0')}:00 · ${fecha}`, `👑 ${linea1}\n${linea2}`, 2);
+              console.log('[nube] resumen horario ' + code + (esRetro ? ' retro h=' + hora : '') + ': ' + linea2);
+              if (code !== 200) process.exit(1);
+            } catch (e) {
+              console.log('WARN resumen: ' + e.message);
+            }
+          }
+          async function resumenHorario(rows) {
+            try {
+              const opts = { timeZone: 'Europe/Madrid' };
+              const h = Number(new Intl.DateTimeFormat('es-ES', { ...opts, hour: '2-digit', hour12: false }).format(new Date()));
+              const fecha = new Intl.DateTimeFormat('es-ES', { ...opts, day: '2-digit', month: '2-digit', year: 'numeric' }).format(new Date());
+              if (h === 0) { await cierreDelDia(); return; }
+              if (h < 8) return; // sale en el primer ciclo disponible; sin ventana de 9 minutos
+              const pend = [];
+              for (const hora of [h - 2, h - 1, h]) { // catch-up de hasta 2 horas perdidas + la hora actual
+                if (hora < 8) continue;
+                if (await yaResumen(String(hora).padStart(2, '0'), fecha)) continue;
+                pend.push(hora);
+              }
+              if (pend.length) {
+                // UNA sola consulta completa (sin corte 12h) para TODO el ciclo: el 'Acumulado hoy' y las
+                // monedas quedan IDENTICOS en main y retro (queja 02/12: el retro corto mostraba 3696 tras 3821)
+                let rowsF = rows;
+                try { const w = await apiOrders(); rowsF = (w.orders || []).filter(o => !EXCLUDED.includes(parseInt(o.current_state, 10))); } catch (_) {}
+                for (const hora of pend) { // ascendente -> en la app (lo nuevo arriba) quedan de menor a mayor
+                  await enviarResumenHora(rowsF, hora, fecha, hora !== h);
+                }
+              }
+            } catch (e) {
+              console.log('WARN resumen: ' + e.message);
+            }
+          }
+          async function comprobarHueco(rows) {
+            try {
+              if (esNocturno()) return;
+              if (!rows || !rows.length) { try { const w = await apiOrders(); rows = (w.orders || []).filter(o => !EXCLUDED.includes(parseInt(o.current_state, 10))); } catch (_) {} }
+              let anchor, mins, lineaUltimo;
+              if (rows && rows.length) {
+                const last = rows[0];
+                // diferencia en wall-clock Madrid (ambos strings sin TZ): inmune al TZ del corredor
+                const ahoraM = nowMadridStr(0);
+                const tAhora = Date.parse(ahoraM.slice(0, 10) + 'T' + ahoraM.slice(11, 19));
+                const tUltimo = Date.parse(String(String(last.date_add)).slice(0, 10) + 'T' + String(String(last.date_add)).slice(11, 19));
+                mins = Math.max(0, Math.round((tAhora - tUltimo) / 60000));
+                anchor = String(last.id);
+                lineaUltimo = `# ${anchor} · ${shortDate(String(last.date_add).slice(0, 19))} (hace ${haceH(mins)})`;
+              } else {
+                mins = 48 * 60 + 1;
+                anchor = '48h+';
+                lineaUltimo = 'sin pedidos validos en mas de 48h';
+              }
+              if (mins <= 240) return; // hueco corto: nada
+              const ya = await new Promise(resolve => {
+                https.get({ hostname: 'ntfy.sh', path: '/' + TOPIC + '/json?poll=1&since=12h' }, res => {
+                  let b = '';
+                  res.on('data', c => b += c);
+                  res.on('end', () => {
+                    const hit = b.split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch (_) { return null; } })
+                      .filter(m => m && m.event === 'message' && m.message)
+                      // dedupe: el cuerpo usa "# 134572" (con espacio) y los pushes "#134572": aceptar ambos
+                      .some(m => m.message.includes('sin pedidos') && (m.message.includes('# ' + anchor) || m.message.includes('#' + anchor) || m.message.includes('48h')));
+                    resolve(hit);
+                  });
+                }).on('error', () => resolve(false));
+              });
+              if (ya) return;
+              const code = await postNtfy('ATENCION: mas de 4 horas sin pedidos', `🚨 ¡ATENCIÓN! Más de 4 horas sin pedidos\nÚltimo: ${lineaUltimo}\nAviso vigente 07-24h`, 4);
+              console.log('[nube] aviso hueco ' + code + ': ' + haceH(mins) + ' sin pedidos (ancla #' + anchor + ')');
+              if (code !== 200) process.exit(1);
+            } catch (e) {
+              console.log('WARN hueco: ' + e.message);
+            }
+          }
+
+          function postNtfy(title, msg, priority, topic) {
+            const tgo = topic || TOPIC;
+            return new Promise((resolve, reject) => {
+              // Publicacion JSON (titulo dentro del payload): titulo EXACTO con €, · y emojis.
+              // El post por cabecera obligaba a recortar ASCII: el titulo salia "20:00 -" y "34,79 -"
+              const payload = Buffer.from(JSON.stringify({ topic: tgo, title: String(title || '').slice(0, 250), message: String(msg || ''), priority: Number(priority || 3), tags: ['shopping_cart'] }), 'utf8');
+              const req = https.request({
+                hostname: 'ntfy.sh', path: '/', method: 'POST',
+                headers: { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': payload.length }
+              }, res => { let b = ''; res.on('data', c => b += c); res.on('end', () => resolve(res.statusCode)); });
+              req.on('error', reject);
+              req.write(payload);
+              req.end();
+            });
+          }
+
+          function cacheIds() {
+            return new Promise(resolve => {
+              https.get({ hostname: 'ntfy.sh', path: '/' + TOPIC + '/json?poll=1&since=12h' }, res => {
+                let b = '';
+                res.on('data', c => b += c);
+                res.on('end', () => {
+                  const ids = new Set();
+                  b.split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch (_) { return null; } })
+                    .filter(m => m && m.event === 'message' && m.message)
+                    .forEach(m => [...m.message.matchAll(/#(\d{6})/g)].forEach(x => ids.add(parseInt(x[1], 10))));
+                  resolve(ids);
+                });
+              }).on('error', () => resolve(new Set()));
+            });
+          }
+
+          // Estado de ids vistos guardado EN el repo GitHub: ntfy.sh solo retiene 12h de historial y,
+          // cuando un push sale de esa ventana, la nube re-empujaba pedidos ya avisados como "nuevos" (desorden correlativo)
+          const GH_REPO = process.env.GITHUB_REPOSITORY || '';
+          const GH_TOK = process.env.GITHUB_TOKEN || '';
+          const STATE_PATH = 'ntfy-state.json';
+          function ghApi(path, method = 'GET', body = null) {
+            return new Promise((resolve, reject) => {
+              const data = body ? Buffer.from(JSON.stringify(body), 'utf8') : null;
+              const req = https.request({
+                hostname: 'api.github.com', path, method,
+                headers: { Authorization: 'Bearer ' + GH_TOK, Accept: 'application/vnd.github+json', 'User-Agent': 'corredor-ntfy', 'Content-Length': data ? data.length : 0 }
+              }, res => { let b = ''; res.on('data', c => b += c); res.on('end', () => { let j = null; try { j = JSON.parse(b); } catch (_) {} resolve({ status: res.statusCode, json: j }); }); });
+              req.on('error', reject);
+              if (data) req.write(data);
+              req.end();
+            });
+          }
+          async function stateIds() {
+            try {
+              if (!GH_REPO || !GH_TOK) return [];
+              const r = await ghApi(`/repos/${GH_REPO}/contents/${STATE_PATH}`);
+              if (r.status !== 200 || !r.json || !r.json.content) return [];
+              return JSON.parse(Buffer.from(r.json.content, 'base64').toString('utf8')).ids || [];
+            } catch (_) { return []; }
+          }
+          async function stateSave(nuevos) {
+            try {
+              const lista = new Set();
+              if (!Array.isArray(nuevos) || !nuevos.length) return;
+              for (let i = 0; i < 2; i++) {
+                const cur = await ghApi(`/repos/${GH_REPO}/contents/${STATE_PATH}`).catch(() => ({ status: 0 }));
+                const sha = cur.json && cur.json.sha;
+                if (sha && cur.json.content) { try { (JSON.parse(Buffer.from(cur.json.content, 'base64').toString('utf8')).ids || []).forEach(x => lista.add(Number(x))); } catch (_) {} }
+                nuevos.forEach(x => lista.add(Number(x)));
+                if (!lista.size) return;
+                const payload = { message: 'chore: ids vistos (+' + lista.size + ')', content: Buffer.from(JSON.stringify({ ids: [...lista].sort((a, b) => a - b).slice(-800) }), 'utf8').toString('base64') };
+                if (sha) payload.sha = sha;
+                const put = await ghApi(`/repos/${GH_REPO}/contents/${STATE_PATH}`, 'PUT', payload);
+                if (put.status === 200 || put.status === 201) { console.log('[nube] estado guardado (' + lista.size + ' ids, +' + nuevos.length + ')'); return; }
+                console.log('WARN estado put ' + put.status + ' intento ' + (i + 1));
+              }
+            } catch (e) {
+              console.log('WARN estado: ' + e.message);
+            }
+          }
+
+          function shortDate(s) { return s.slice(8, 10) + '/' + s.slice(5, 7) + ' ' + s.slice(11, 16); }
+
+          function apiOrders() {
+            const display = encodeURIComponent('[id,total_paid_tax_incl,date_add,current_state,id_address_delivery]');
+            const url = `https://vidacampista.com/api/orders?ws_key=${WS}&output_format=JSON&display=${display}&sort=[id_DESC]&limit=80`;
+            // 5xx del hosting en realidad duran segundos (502 08/12 21:53, 500 09/12 01:48 mataron el ciclo por falta de reintentos): 3 intentos con pausa 15s/30s antes de fallar
+            return (async () => {
+              let lastErr;
+              for (let i = 0; i < 3; i++) {
+                if (i) await sleep(i === 1 ? 15000 : 30000);
+                try {
+                  const r = await fetch(url);
+                  if (r.ok) return await r.json();
+                  lastErr = new Error('API pedidos ' + r.status);
+                  if (r.status < 500) throw lastErr; // 4xx definitivo (ws_key, etc.): sin reintento, alerta inmediata
+                  console.log('WARN intento ' + (i + 1) + ': API 5xx ' + r.status + ', reintento');
+                } catch (e) {
+                  if (e === lastErr) throw e; // 4xx: no reintenta
+                  lastErr = e; // fallo de red: reintenta
+                  console.log('WARN intento ' + (i + 1) + ' (red): ' + e.message);
+                }
+              }
+              throw lastErr;
+            })();
+          }
+
+          async function isoForCountries(ids) {
+            const out = {};
+            const unique = [...new Set(ids.filter(Boolean).map(Number))];
+            if (!unique.length) return () => '-';
+            try {
+              const url = `https://vidacampista.com/api/countries?ws_key=${WS}&output_format=JSON&display=${encodeURIComponent('[id,iso_code]')}&limit=100`;
+              const j = await (await fetch(url)).json();
+              for (const c of (j.countries || [])) out[c.id] = c.iso_code;
+              for (const cid of unique.filter(i => !out[i])) {
+                const u = `https://vidacampista.com/api/countries?ws_key=${WS}&output_format=JSON&display=${encodeURIComponent('[id,iso_code]')}&filter%5Bid%5D=${cid}`;
+                const j2 = await (await fetch(u)).json();
+                for (const c of (j2.countries || [])) out[c.id] = c.iso_code;
+              }
+            } catch (_) {}
+            return id => out[Number(id)] || '-';
+          }
+
+          async function main() {
+            if (PING === 'si') {
+              const code = await postNtfy('Corredor nube ACTIVO', 'Prueba desde GitHub: el corredor de la nube funciona. Las alertas de pedidos no dependen del PC ni del movil.', 4);
+              console.log('ping ntfy:', code);
+              if (code !== 200) process.exit(1);
+              return;
+            }
+            await latidoNube();
+            const known = await cacheIds();
+            const vistosAntes = new Set(await stateIds());
+            vistosAntes.forEach(x => known.add(Number(x)));
+            const porGuardar = () => validos.map(o => Number(o.id)).filter(x => !vistosAntes.has(x));
+            const raw = await apiOrders();
+            const limite = nowMadridStr(-12 * 3600 * 1000); // hace 12h REALES en hora Madrid
+            const hoyM = nowMadridStr().slice(0, 10);
+            const ayerM = nowMadridStr(-24 * 3600 * 1000).slice(0, 10);
+            const remate = parseInt(nowMadridStr().slice(11, 13), 10) < 3; // 00:00-02:59 Madrid
+            // Acumulado REAL del dia (SIN corte 12h, criterio Vida 7) para los titulos "(X € hoy)"
+            const hoyFull = (raw.orders || []).filter(o => String(o.date_add).slice(0, 10) === hoyM && !EXCLUDED.includes(parseInt(o.current_state, 10)));
+            const hoySumFull = hoyFull.reduce((s, r) => s + effDe(r) * (Number(r.total_paid_tax_incl) || 0), 0);
+            const totalHoyTxt = () => '(' + hoySumFull.toLocaleString('es-ES', { style: 'currency', currency: 'EUR' }) + ' hoy)';
+            const validos = (raw.orders || [])
+              .filter(o => !EXCLUDED.includes(parseInt(o.current_state, 10)))
+              // date_add es hora local Madrid: string comparable evita el parse UTC que dejaba pasar viejos
+              .filter(o => String(o.date_add).slice(0, 19) >= limite)
+              // REGLA DIA (espejo PC 29/11): pedidos de ayer SOLO 00-02:59 bloque nocturno ordenado; jamas despues
+              .filter(o => { const dm = String(o.date_add).slice(0, 10); return dm === hoyM || (remate && dm === ayerM); })
+              // el ultimo en llegar PRIMERO (fecha desc; desempate por id)
+              .sort((a, b) => (new Date(String(b.date_add).slice(0, 19)) - new Date(String(a.date_add).slice(0, 19))) || (b.id - a.id));
+            if (!validos.length) { await comprobarHueco(validos); await resumenHorario(validos); console.log('[nube] sin novedades'); return; }
+            const iso = await isoForCountries(validos.map(o => o.id_address_delivery));
+            const news = validos.filter(o => !known.has(o.id));
+            if (!news.length) { await stateSave(porGuardar()); await comprobarHueco(validos); await resumenHorario(validos); console.log('[nube] sin novedades (' + validos.length + ' ya empujados por otro corredor)'); return; }
+            // CADA pedido sale individual (estilo WhatsApp): titulo propio, color y banner por su importe
+            function lineDe(o) {
+              const c = colorDeImporte(o.total_paid_tax_incl);
+              const sep = c.emoji ? ' ' : '';
+              return { prio: prioDeImporte(o.total_paid_tax_incl), text: `• **#${o.id}** — ${c.emoji}${sep}${Number(o.total_paid_tax_incl).toLocaleString('es-ES', { style: 'currency', currency: 'EUR' })} — ${shortDate(String(o.date_add).slice(0, 19))} · ${STATE_NAMES[o.current_state] || ('estado ' + o.current_state)} · -${iso(o.id_address_delivery)}` };
+            }
+            let empujados = [];
+            try {
+              // ORDEN CORRELATIVO: del mas viejo al mas nuevo (#X -> #X+1 -> ...), el anuncio y el timbre van en el primero
+              const asc = [...news].reverse();
+              const indiv = asc.slice(0, 15);
+              const prioMaxBurst = news.reduce((m, n) => Math.max(m, prioDeImporte(n.total_paid_tax_incl)), 3);
+              for (const o of indiv) {
+                try {
+                  if (empujados.length > 0) await sleep(1150); // segundos distintos por mensaje
+                  const f = lineDe(o);
+                  // un solo timbre por rafaga: el primero suena con el peso del pedido mas grande, el resto entra silencioso
+                  const idx = empujados.length;
+                  const esRafaga = news.length > 1;
+                  const esRafagaSilenciosa = esRafaga && idx > 0;
+                  const prioFinal = esNocturno() ? 1 : (esRafagaSilenciosa ? 1 : (esRafaga ? prioMaxBurst : f.prio));
+                  const prefijo = (esRafaga && idx === 0) ? `${news.length} pedidos nuevos — ` : '';
+                  // titulo con importe + acumulado del dia, ESPEJO del formato del PC (ntfy-pedidos.js)
+                  const code2 = await postNtfy(`${prefijo}Nuevo pedido #${o.id} - ${Number(o.total_paid_tax_incl).toLocaleString('es-ES', { style: 'currency', currency: 'EUR' })} ${totalHoyTxt()}`, f.text, prioFinal);
+                  if (code2 !== 200) throw new Error('ntfy ' + code2);
+                  empujados.push(o);
+                } catch (e2) {
+                  console.log('WARN push individual ' + o.id + ': ' + e2.message); break;
+                }
+              }
+              const resto = asc.slice(empujados.length);
+              if (resto.length) {
+                await sleep(1150);
+                const code2 = await postNtfy(`…y ${resto.length} pedidos mas`, resto.slice(0, 15).map(n => lineDe(n).text).join('\n') + (resto.length > 15 ? `\n…y ${resto.length - 15} mas` : ''), 1);
+                if (code2 !== 200) throw new Error('ntfy ' + code2);
+              }
+              console.log(`[nube] push ok -> ${empujados.length + resto.length} pedido(s) individuales [${asc.slice(0, 15).map(n => n.id + '/' + iso(n.id_address_delivery)).join(', ')}]`);
+            } catch (_) {
+              // blindaje: si el envio individual falla, agrupamos SOLO lo que falta por empujar (ascendente)
+              const pendientes = news.filter(n => !empujados.includes(n)).reverse();
+              let lines;
+              try {
+                lines = pendientes.slice(0, 15).map(o => lineDe(o).text);
+              } catch (__) {
+                lines = pendientes.slice(0, 15).map(o =>
+                  `• **#${o.id}** — ${Number(o.total_paid_tax_incl).toLocaleString('es-ES', { style: 'currency', currency: 'EUR' })} — ${shortDate(String(o.date_add).slice(0, 19))} · ${STATE_NAMES[o.current_state] || ('estado ' + o.current_state)} · -${iso(o.id_address_delivery)}`);
+              }
+              const extra = pendientes.length > 15 ? `\n…y ${pendientes.length - 15} mas` : '';
+              const title = pendientes.length === 1 ? `Nuevo pedido #${pendientes[0].id} - ${Number(pendientes[0].total_paid_tax_incl).toLocaleString('es-ES', { style: 'currency', currency: 'EUR' })} ${totalHoyTxt()}` : `${pendientes.length} pedidos nuevos`;
+              const prioMax = pendientes.reduce((m, n) => Math.max(m, prioDeImporte(n.total_paid_tax_incl)), 3);
+              const code = await postNtfy(title, lines.join('\n') + extra, esNocturno() ? 1 : prioMax);
+              console.log(`[nube] push ${code} -> ${pendientes.length} pedido(s) [${pendientes.map(n => n.id + '/' + iso(n.id_address_delivery)).join(', ')}]`);
+              if (code !== 200) process.exit(1);
+            }
+            await stateSave(porGuardar());
+            await comprobarHueco(validos);
+            await resumenHorario(validos);
+          }
+
+          main().catch(e => { console.error('ERROR: ' + e.message); process.exit(1); });
+          EOFX
+          node /tmp/oc.js
+      - name: Aviso si el corredor nube falla
+        if: failure()
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: 'curl -s -H "Title: SISTEMA PEDIDOS - FALLO corredor nube" -H "Priority: 4" -H "Tags: rotating_light" -d "El corredor de GitHub fallo. Revisa github.com/vidacampista-bot/ntfy-corredor/actions" https://ntfy.sh/$NTFY_TOPIC'
+      - name: Corredor de transporte (REDUR/DHL/Correos/GLS -> Correos importantes)
+        continue-on-error: true
+        env:
+          IMAP_USER: ${{ secrets.IMAP_USER }}
+          IMAP_PASS: ${{ secrets.IMAP_PASS }}
+          IMAP_HOST: ${{ secrets.IMAP_HOST }}
+          NTFY_CORREOS: ${{ secrets.NTFY_CORREOS }}
+          PING: ${{ github.event.inputs.ping }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/imaplib && cd /tmp/imaplib && npm init -y >/dev/null 2>&1 && npm install imapflow --no-audit --no-fund --loglevel=error >/dev/null 2>&1
+          cat > /tmp/vc-transporte.js <<'EOFX'
+          const fs = require('fs');
+          const https = require('https');
+          const { ImapFlow } = require('/tmp/imaplib/node_modules/imapflow');
+
+          const TOPIC = process.env.NTFY_CORREOS;
+            if (!TOPIC) { console.error('FALLO: falta NTFY_CORREOS (Secret).'); process.exit(1); }
+          const PING = process.env.PING;
+          const IMAP_USER = process.env.IMAP_USER;
+          const IMAP_PASS = process.env.IMAP_PASS;
+          const GH_REPO = process.env.GITHUB_REPOSITORY || '';
+          const GH_TOK = process.env.GITHUB_TOKEN || '';
+          const STATE_PATH = 'transporte-state.json';
+          // REDUR / GLS (Dibel J2 Logistica) / DHL (Pilar + noreply) / Correos Express (b2bconecta)
+          const SENDERS = [
+            ['redurf.envios@redur.es', 'REDUR (Transportes Lozano)'],
+            ['j2logistica@j2logistica.com', 'GLS (Dibel J2 Logistica)'],
+            ['pilar@vidacampista.com', 'DHL (Pilar)'],
+            ['noreply@dhl.com', 'DHL'],
+            ['no.reply@b2bconecta.com', 'Correos Express (b2bconecta)']
+          ];
+          const LOOKBACK_MS = 72 * 3600 * 1000;
+          const FRESH_MS = 24 * 3600 * 1000;
+          const tf = new Intl.DateTimeFormat('es-ES', { timeZone: 'Europe/Madrid', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+          function shortDate(d) {
+            const p = Object.fromEntries(tf.formatToParts(d).map(x => [x.type, x.value]));
+            return p.day + '/' + p.month + '/' + p.year + ' ' + p.hour + ':' + p.minute;
+          }
+          // prio 5 de dia (07:30-22:00 Madrid) / 1 de noche (silencio como el daemon del PC)
+          function prioDe() {
+            try {
+              const p = Object.fromEntries(new Intl.DateTimeFormat('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit', hour12: false, weekday: 'narrow' }).formatToParts(new Date()).map(x => [x.type, x.value]));
+              const min = (parseInt(p.hour, 10) % 24) * 60 + parseInt(p.minute, 10);
+              const finde = (p.weekday === 'S' || p.weekday === 'D');
+              if (min >= 22 * 60 || min < 7 * 60 + 30) return 1;
+              if (finde && min < 8 * 60 + 30) return 1;
+              return 5;
+            } catch (_) { return 5; }
+          }
+          function labelDe(from) {
+            const hit = SENDERS.find(s => (from || '').toLowerCase() === s[0]);
+            return hit ? hit[1] : 'Transporte';
+          }
+          function postNtfy(title, msg, prio) {
+            return new Promise((resolve, reject) => {
+              const data = Buffer.from(msg, 'utf8');
+              const req = https.request({ hostname: 'ntfy.sh', path: '/' + TOPIC, method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': data.length, Title: title, Priority: String(prio || 3), Tags: 'email' } }, res => { let b = ''; res.on('data', c => b += c); res.on('end', () => resolve(res.statusCode)); });
+              req.on('error', reject); req.write(data); req.end();
+            });
+          }
+          function ghApi(p, method) {
+            return new Promise((resolve, reject) => {
+              const req = https.request({ hostname: 'api.github.com', path: p, method: method || 'GET', headers: { Authorization: 'Bearer ' + GH_TOK, Accept: 'application/vnd.github+json', 'User-Agent': 'corredor-transporte' } }, res => { let b = ''; res.on('data', c => b += c); res.on('end', () => { let j = null; try { j = JSON.parse(b); } catch (_) {} resolve({ status: res.statusCode, json: j }); }); });
+              req.on('error', reject); req.end();
+            });
+          }
+          async function stateLoad() {
+            try {
+              const r = await ghApi('/repos/' + GH_REPO + '/contents/' + STATE_PATH);
+              if (r.status !== 200 || !r.json || !r.json.content) return { seeded: false, mids: [] };
+              const j = JSON.parse(Buffer.from(r.json.content, 'base64').toString('utf8'));
+              return { seeded: !!j.seeded, mids: j.mids || [] };
+            } catch (_) { return { seeded: false, mids: [] }; }
+          }
+          function ghPut(path, payload) {
+            return new Promise((resolve, reject) => {
+              const data = Buffer.from(JSON.stringify(payload), 'utf8');
+              const req = https.request({ hostname: 'api.github.com', path, method: 'PUT', headers: { Authorization: 'Bearer ' + GH_TOK, Accept: 'application/vnd.github+json', 'User-Agent': 'corredor-transporte', 'Content-Length': data.length } }, res => { let b = ''; res.on('data', c => b += c); res.on('end', () => resolve(res.statusCode)); });
+              req.on('error', reject); req.write(data); req.end();
+            });
+          }
+          async function stateSaveOk(st) {
+            for (let i = 0; i < 2; i++) {
+              try {
+                const cur = await ghApi('/repos/' + GH_REPO + '/contents/' + STATE_PATH);
+                const body = { seeded: st.seeded, mids: st.mids.slice(-500) };
+                if (cur.status === 200 && cur.json && cur.json.content) {
+                  const prev = JSON.parse(Buffer.from(cur.json.content, 'base64').toString('utf8'));
+                  const set = new Set([...(prev.mids || []), ...st.mids]);
+                  if (prev.failAt) body.failAt = prev.failAt;
+                  body.mids = [...set];
+                }
+                const payload = { message: 'chore: transporte estado (' + body.mids.length + ' mids)', content: Buffer.from(JSON.stringify(body), 'utf8').toString('base64') };
+                if (cur.status === 200 && cur.json && cur.json.sha) payload.sha = cur.json.sha;
+                const code = await ghPut('/repos/' + GH_REPO + '/contents/' + STATE_PATH, payload);
+                if (code === 200 || code === 201) return true;
+              } catch (_) {}
+            }
+            return false;
+          }
+          // dedupe contra el daemon del PC: si ya se aviso por ntfy (mismo remitente+asunto+fecha) en 12h, no duplicar
+          function cacheKeys() {
+            return new Promise(resolve => {
+              https.get({ hostname: 'ntfy.sh', path: '/' + TOPIC + '/json?poll=1&since=12h' }, res => {
+                let b = '';
+                res.on('data', c => b += c);
+                res.on('end', () => resolve(b));
+              }).on('error', () => resolve(''));
+            });
+          }
+          async function escanear() {
+            const IMAP_HOST = process.env.IMAP_HOST; if (!IMAP_HOST) { console.error('FALLO: falta IMAP_HOST (Secret).'); process.exit(1); }
+            const c = new ImapFlow({ host: IMAP_HOST, port: 993, secure: true, auth: { user: IMAP_USER, pass: IMAP_PASS }, logger: false });
+            await c.connect();
+            const out = [];
+            for (const box of ['INBOX', 'INBOX.Junk']) {
+              try {
+                const lock = await c.getMailboxLock(box);
+                try {
+                  const uids = await c.search({ since: new Date(Date.now() - LOOKBACK_MS) });
+                  for await (const msg of c.fetch(uids, { envelope: true, uid: true })) {
+                    const env = msg.envelope || {};
+                    const from = env.from && env.from[0] ? (env.from[0].address || '') : '';
+                    const hit = SENDERS.find(s => from.toLowerCase() === s[0]);
+                    if (!hit) continue;
+                    out.push({ mid: env.messageId || (box + '|' + msg.uid + '|' + String(env.date) + '|' + (env.subject || '').slice(0, 60)), box, from, label: hit[1], subject: (env.subject || '').trim() || '(sin asunto)', date: env.date ? new Date(env.date) : null });
+                  }
+                } finally { lock.release(); }
+              } catch (e) { console.error(box + ' err: ' + e.message); }
+            }
+            await c.logout();
+            return out;
+          }
+          async function main() {
+            if (PING === 'si') {
+              const code = await postNtfy('Vigilancia transporte ACTIVA (nube)', 'Prueba desde GitHub: REDUR, GLS, DHL y Correos Express vigilados 24/7. No depende del PC.', 4);
+              console.log('ping ' + code);
+              return;
+            }
+            const todos = await escanear();
+            const cache = await cacheKeys();
+            const st = await stateLoad();
+            const seen = new Set(st.mids);
+            if (!st.seeded) {
+              // arranque: marca todo lo existente sin avisar (evita push de historico)
+              st.mids = todos.map(t => t.mid);
+              st.seeded = true;
+              await stateSaveOk(st);
+              console.log('[nube-transporte] sembrado inicial: ' + st.mids.length + ' mids, sin pushes (lookback 72h)');
+              return;
+            }
+            const ahora = Date.now();
+            const nuevos = todos.filter(t => !seen.has(t.mid) && t.date && (ahora - t.date.getTime()) <= FRESH_MS);
+            // los viejos (>24h) se marcan vistos sin avisar
+            todos.filter(t => !seen.has(t.mid) && (!t.date || (ahora - t.date.getTime()) > FRESH_MS)).forEach(t => { st.mids.push(t.mid); seen.add(t.mid); });
+            let hechos = [];
+            for (const t of nuevos) {
+              const fechaStr = shortDate(t.date);
+              // el daemon del PC empuja "Tienes un correo de <from> / <subject> / <date>":
+              const yaPorDaemon = t.date && cache.includes(t.from) && cache.includes(t.subject) && cache.includes(fechaStr);
+              st.mids.push(t.mid); seen.add(t.mid);
+              if (yaPorDaemon) { console.log('[nube-transporte] ya avisado por daemon: ' + t.subject); continue; }
+              const prio = prioDe();
+              const code = await postNtfy(labelDe(t.from) + ': correo nuevo', '📧 Nuevo correo de ' + t.from + '\n📩 ' + t.subject + '\n' + fechaStr + ' · ' + (t.box === 'INBOX.Junk' ? 'SPAM' : 'INBOX'), prio);
+              console.log('[nube-transporte] push ' + code + ' (' + t.label + '): ' + t.subject);
+              if (code !== 200) throw new Error('ntfy ' + code);
+              hechos.push(t);
+            }
+            await stateSaveOk(st);
+            if (!nuevos.length) console.log('[nube-transporte] sin novedades (' + todos.length + ' vigilados en 72h)');
+          }
+          main().catch(e => { console.error('ERROR transporte: ' + e.message); process.exit(1); });
+          EOFX
+          node /tmp/vc-transporte.js
+      - name: Aviso si falla la vigilancia de transporte
+        if: failure()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NTFY_CORREOS: ${{ secrets.NTFY_CORREOS }}
+        run: |
+          sleep 5
+          curl -s -m 10 -H "Title: SISTEMA TRANSPORTE - FALLO corredor nube" -H "Priority: 3" -H "Tags: rotating_light" -d "El corredor de transporte fallo (REDUR/DHL/Correos/GLS). Revisa github.com/vidacampista-bot/ntfy-corredor/actions" https://ntfy.sh/$NTFY_CORREOS || true
+          exit 0

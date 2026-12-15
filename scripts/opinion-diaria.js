@@ -459,9 +459,23 @@ async function main() {
   }
 
   // envio con reintento
-  if (process.env.NTFY_DEDUP_CACHE !== '0') {
-    const cacheYa = await new Promise(res => { https.get({ hostname: 'ntfy.sh', path: '/' + CONFIG.NTFY_TOPIC + '/json?poll=1&since=23h', timeout: 15000 }, r => { let b = ''; r.on('data', c => b += c); r.on('end', () => res(b.split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch (_) { return null; } }).some(m => m && m.event === 'message' && String(m.title || '').includes('opinion del dia'))); }).on('error', () => res(false)); });
-    if (cacheYa) { logLine('guard', 'ya hay opinion en el canal (cache 23h); no repito'); return; }
+  if (process.env.NTFY_DEDUP_CACHE !== '0' && !CONFIG.SELFTEST) {
+    const yaCache = await new Promise(res => {
+      https.get({
+        hostname: 'ntfy.sh',
+        path: '/' + CONFIG.NTFY_TOPIC + '/json?poll=1&since=23h',
+        timeout: 15000
+      }, r => {
+        let b = '';
+        r.on('data', c => { b += c; });
+        r.on('end', () => {
+          const msgs = b.split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch (_) { return null; } });
+          const hit = msgs.some(m => m && m.event === 'message' && String(m.title || '').includes('opinion del dia'));
+          res(hit);
+        });
+      }).on('error', () => res(false));
+    });
+    if (yaCache) { logLine('guard', 'ya hay opinion en el canal (cache 23h); no repito'); return; }
   }
   let sent = null;
   for (let i = 1; i <= 3 && !sent; i++) {

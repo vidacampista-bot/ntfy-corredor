@@ -1,7 +1,7 @@
 name: diarios
 on:
   schedule:
-    - cron: '5,35 * * * *'
+    - cron: '8,38 * * * *'
   workflow_dispatch:
     inputs:
       ping:
@@ -33,7 +33,7 @@ jobs:
             node scripts/opinion-diaria.js --enviar
             exit 0
           fi
-          if [ "$H" = "7" ] && [ "$M" = "35" ]; then node scripts/agenda-diaria.js; fi
-          if [ "$H" = "20" ] && [ "$M" = "35" ]; then node scripts/agenda-diaria.js --manana; fi
-          if [ "$H" = "20" ] && [ "$M" = "5" ]; then node scripts/opinion-diaria.js; fi
-          if [ "$H" = "21" ] && [ "$M" = "5" ]; then node scripts/informe-diario.js --enviar; fi
+          if [ "$H" = "7" ] && [ "$M" = "38" ]; then node scripts/agenda-diaria.js; fi
+          if [ "$H" = "20" ] && [ "$M" = "38" ]; then node scripts/agenda-diaria.js --manana; fi
+          if [ "$H" = "20" ] && [ "$M" = "8" ]; then node scripts/opinion-diaria.js; fi
+          if [ "$H" = "21" ] && [ "$M" = "8" ]; then node scripts/informe-diario.js --enviar; fi
